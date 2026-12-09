@@ -1,0 +1,14 @@
+# 私有配置（含登录 token，绝不提交）
+config.py
+
+# 本地运行产物
+.client_uid
+captcha_debug/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 编辑器
+.idea/
+.vscode/

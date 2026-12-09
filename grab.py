@@ -3,8 +3,9 @@
 
 流程：
   1. 预检登录态与场地数据，解析 config.TARGETS 中的（时间, 场地）
-  2. 开抢前 PRE_SOLVE_SECONDS 秒弹出人机验证，通常只需完成一次
-  3. 到点后轮询余量，发现目标空闲立即下单
+  2. 开抢前 PRE_SOLVE_SECONDS 秒准备人机验证：默认自动识别，
+     失败自动换一张重试，连续失败若干次才回退到人工点击
+  3. 到点后轮询余量，发现目标空闲立即下单；全部被抢光时自动退出提醒改配置
   4. 拿到 tradeNo 即成功，打印支付页链接后退出（不代付）
 """
 import base64
@@ -26,6 +27,17 @@ TAKEN_HINTS = ("已被", "已订", "售罄", "占用", "约满", "已满", "满�
 
 def log(message):
     print(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {message}", flush=True)
+
+
+def beep(count=3):
+    try:
+        import winsound
+
+        for _ in range(count):
+            winsound.Beep(1500, 250)
+            winsound.Beep(1000, 150)
+    except Exception:
+        pass
 
 
 def load_cfg():
@@ -81,52 +93,59 @@ def iter_spaces(grid):
             yield space
 
 
-def parse_grid(grid):
+def build_index(grid):
+    """查找表：时间段 -> timeId、场地名 -> space。
+
+    timeId 每天不同（场地 id 稳定），所以必须用目标日期当天的数据解析。
+    """
     times = {}
     for slot in grid.get("spaceTimeInfo") or []:
-        times[str(slot.get("id"))] = (norm_hm(slot.get("beginTime")), norm_hm(slot.get("endTime")))
-    spaces = list(iter_spaces(grid))
+        span = (norm_hm(slot.get("beginTime")), norm_hm(slot.get("endTime")))
+        times[span] = str(slot.get("id"))
+    spaces = {}
+    for space in iter_spaces(grid):
+        spaces[norm_space(space.get("spaceName"))] = space
     return times, spaces
 
 
-def resolve_targets(grid, targets):
-    times, spaces = parse_grid(grid)
-    resolved = []
+def resolve_cell(times, spaces, spec):
+    """返回 (time_id, space, cell)；数据里没有该时间段/场地时返回 None。"""
+    time_id = times.get((spec["begin"], spec["end"]))
+    space = spaces.get(spec["want"])
+    if time_id is None or space is None:
+        return None
+    return time_id, space, space.get(time_id) or space.get(str(time_id))
+
+
+def parse_specs(targets):
+    specs = []
     for time_str, space_name in targets:
-        try:
-            begin, end = [norm_hm(part) for part in str(time_str).split("-")]
-        except ValueError:
+        parts = [norm_hm(part) for part in str(time_str).split("-")]
+        if len(parts) != 2:
             raise SystemExit(f"时间格式应为 HH:MM-HH:MM：{time_str}")
-        time_id = next((tid for tid, span in times.items() if span == (begin, end)), None)
-        if time_id is None:
-            available = sorted({span for span in times.values()})
-            raise SystemExit(f"找不到时间段 {time_str}；可选：{available}")
-
-        want = norm_space(space_name)
-        space = next((sp for sp in spaces if norm_space(sp.get("spaceName")) == want), None)
-        if space is None:
-            names = sorted({str(sp.get("spaceName")) for sp in spaces})
-            raise SystemExit(f"找不到场地 {space_name}；可选：{names}")
-
-        cell = space.get(time_id) or space.get(str(time_id)) or {}
-        resolved.append(
+        specs.append(
             {
-                "begin": begin,
-                "end": end,
-                "time_id": time_id,
-                "space_id": str(space.get("id")),
-                "space_name": space.get("spaceName"),
-                "fee": to_number(cell.get("orderFee")),
+                "begin": parts[0],
+                "end": parts[1],
+                "want": norm_space(space_name),
+                "label": f"{space_name} {parts[0]}-{parts[1]}",
             }
         )
-    return resolved
+    return specs
 
 
-def find_cell(grid, target):
-    for space in iter_spaces(grid):
-        if str(space.get("id")) == target["space_id"]:
-            return space.get(target["time_id"]) or space.get(str(target["time_id"]))
-    return None
+def validate_specs(specs, grid):
+    """用参考日期的数据校验目标名称是否存在，给出友好报错。"""
+    times, spaces = build_index(grid)
+    for spec in specs:
+        if (spec["begin"], spec["end"]) not in times:
+            available = sorted(f"{b}-{e}" for b, e in times)
+            raise SystemExit(
+                f"找不到时间段 {spec['begin']}-{spec['end']}；可选：{available}"
+            )
+        if spec["want"] not in spaces:
+            names = sorted(str(sp.get("spaceName")) for sp in iter_spaces(grid))
+            raise SystemExit(f"找不到场地 {spec['want']}号；可选：{names}")
 
 
 def is_free(cell):
@@ -152,14 +171,67 @@ def pick_phone(grid, cfg):
 
 # ---------- 验证码 ----------
 
-def solve_captcha(client, client_uid, cfg):
-    """获取验证码 -> 点击 -> 校验，返回 (captchaVerification, captchaToken)。"""
-    from captcha_ui import CaptchaCancelled, pick_points_gui
+def _make_auto_solver(cfg):
+    """按 config 组装自动识别函数，返回 (solve, 名称)；不可用时 solve 为 None。
 
+    solve(image_bytes, words) -> (points 或 None, margin 或 None)
+    """
+    name = str(getattr(cfg, "AUTO_SOLVER", "ts") or "ts").lower()
+    min_margin = float(getattr(cfg, "AUTO_MIN_MARGIN", 0.10))
+    try:
+        if name == "ts":
+            from captcha_auto2 import solve_points, warmup
+
+            warmup()  # 缺依赖/模型时立刻失败，直接回退人工
+
+            def solve(image, words):
+                try:
+                    points, info = solve_points(image, words, min_margin=min_margin)
+                    return points, info.get("margin")
+                except Exception as exc:
+                    log(f"自动识别异常：{exc}")
+                    return None, None
+
+            return solve, name
+        if name == "ddddocr":
+            from captcha_auto import auto_solve_click_word
+
+            def solve(image, words):
+                try:
+                    return auto_solve_click_word(image, words), None
+                except Exception:
+                    return None, None
+
+            return solve, name
+        log(f"未知的 AUTO_SOLVER={name}，将使用人工点击")
+    except Exception as exc:
+        log(f"自动识别不可用（{exc}），将使用人工点击")
+    return None, name
+
+
+def solve_captcha(client, client_uid, cfg):
+    """获取验证码 -> 点击 -> 校验，返回 (captchaVerification, captchaToken)。
+
+    USE_AUTO_SOLVER 开启时自动识别，失败自动换一张重试；
+    连续 AUTO_FALLBACK_AFTER 次失败才回退到人工点击。
+    """
     use_auto = bool(getattr(cfg, "USE_AUTO_SOLVER", False))
-    auto_attempts = 0
+    auto, auto_name = _make_auto_solver(cfg) if use_auto else (None, "")
+    if auto is not None:
+        log(f"验证码自动识别已启用（{auto_name}）")
+    fallback_after = max(1, int(getattr(cfg, "AUTO_FALLBACK_AFTER", 8)))
+    retry_gap = float(getattr(cfg, "AUTO_RETRY_GAP", 2.0))
+    fails = 0
+
     while True:
-        data = client.captcha_get(client_uid) or {}
+        try:
+            data = client.captcha_get(client_uid) or {}
+        except VenueError as exc:
+            if exc.code == 250 or "超出限制" in (exc.message or ""):
+                log("验证码获取被限流，等待 18 秒后重试…")
+                time.sleep(18)
+                continue
+            raise
         if data.get("repCode") != "0000":
             raise SystemExit(f"获取验证码失败：repCode={data.get('repCode')} msg={data.get('repMsg')}")
         rep = data.get("repData") or {}
@@ -177,18 +249,28 @@ def solve_captcha(client, client_uid, cfg):
         )
 
         points = None
-        if use_auto and auto_attempts < 2:
-            from captcha_auto import auto_solve_click_word
-
-            points = auto_solve_click_word(image, words)
-            if points:
-                log("自动识别完成，正在校验…")
+        if auto is not None:
+            t0 = time.time()
+            points, margin = auto(image, words)
+            cost = (time.time() - t0) * 1000
+            extra = f" margin={margin:.3f}" if margin is not None else ""
+            log(f"自动识别{'完成' if points else '失败'}{extra}（{cost:.0f} ms）")
 
         if not points:
+            if auto is not None and fails < fallback_after:
+                fails += 1
+                log(f"换一张验证码重试（连续失败 {fails}/{fallback_after}）")
+                time.sleep(retry_gap)
+                continue
+            if auto is not None:
+                log(f"自动识别连续失败 {fails} 次，转人工点击")
+            from captcha_ui import CaptchaCancelled, pick_points_gui
+
             try:
                 points = pick_points_gui(image, words)
             except CaptchaCancelled as exc:
                 raise SystemExit(str(exc))
+            fails = 0
 
         point_str = json.dumps(
             [{"x": x, "y": y} for x, y in points], separators=(",", ":")
@@ -198,8 +280,9 @@ def solve_captcha(client, client_uid, cfg):
             verification = aes_ecb_base64(token + "---" + point_str, secret)
             return verification, token
 
-        auto_attempts += 1
-        log(f"人机验证未通过（repCode={check.get('repCode')}），重新获取…")
+        fails += 1
+        log(f"人机验证未通过（repCode={check.get('repCode')}），换一张重试…")
+        time.sleep(retry_gap)
 
 
 # ---------- 下单 ----------
@@ -223,18 +306,15 @@ def build_submit_body(site_id, date_str, grid, target, phone, cred):
     return body
 
 
-def fetch_reference_grid(client, site_id, date_str, advance_days):
-    """目标日期未开放时，改用窗口内最后一天的数据来解析场地编号。"""
+def fetch_reference_grid(client, site_id, date_str):
+    """目标日期未开放时，用今天的数据校验目标（轮询时会按当天实时数据重新解析）。"""
     try:
         return client.day_info(site_id, date_str)
     except VenueError as exc:
         if exc.code in (408, 406, 401):
             raise
-        if advance_days and advance_days >= 2:
-            fallback = (date.today() + timedelta(days=advance_days - 1)).isoformat()
-            log(f"目标日期尚未开放（{exc.message or exc.code}），改用 {fallback} 的场次数据")
-            return client.day_info(site_id, fallback)
-        raise
+        log(f"目标日期尚未开放（{exc.message or exc.code}），改用今天的场次数据校验目标")
+        return client.day_info(site_id, date.today().isoformat())
 
 
 # ---------- 主流程 ----------
@@ -271,23 +351,31 @@ def run():
         log("等待进入准备阶段…")
         wait_until(prep_ts)
 
-    grid = fetch_reference_grid(client, site_id, date_str, advance_days)
-    targets = resolve_targets(grid, cfg.TARGETS)
+    grid = fetch_reference_grid(client, site_id, date_str)
+    specs = parse_specs(cfg.TARGETS)
+    validate_specs(specs, grid)
     phone = pick_phone(grid, cfg)
     captcha_required = need_captcha(grid, cfg)
-    log(
-        "目标列表："
-        + "，".join(f"{t['space_name']} {t['begin']}-{t['end']}" for t in targets)
-    )
+    log("目标列表：" + "，".join(spec["label"] for spec in specs))
     if phone:
         log(f"预约手机号：{phone[:3]}****{phone[-4:]}")
     log(f"人机验证：{'需要' if captcha_required else '不需要'}")
+
+    # 目标日期已开放且所有目标都不可约时，直接退出（省掉一次验证码）
+    if date_str in (grid.get("reservationDateList") or []):
+        times, spaces = build_index(grid)
+        found = [resolve_cell(times, spaces, spec) for spec in specs]
+        if found and all(item and not is_free(item[2]) for item in found):
+            log("目标日期当前已无可用场次（均已被预约或不可预约），脚本退出")
+            print("提示：请修改 config.py 中的 TARGETS 后重新运行。", flush=True)
+            beep(2)
+            return 3
 
     creds = []
     if captcha_required:
         count = max(1, int(getattr(cfg, "PRE_SOLVE_COUNT", 1)))
         for index in range(count):
-            log(f"请完成人机验证（{index + 1}/{count}）")
+            log(f"准备人机验证（{index + 1}/{count}）")
             creds.append(solve_captcha(client, client_uid, cfg))
         log("人机验证已就绪，等待开抢…")
 
@@ -299,8 +387,9 @@ def run():
     # 迟到启动（开抢时间已过）时也至少保留完整的尝试窗口
     deadline = max(start_ts, time.time()) + float(getattr(cfg, "HARD_DEADLINE_MINUTES", 10)) * 60
 
-    attempts = [0] * len(targets)
-    dead = [False] * len(targets)
+    attempts = [0] * len(specs)
+    dead = [False] * len(specs)
+    sold_out_rounds = 0
 
     while time.time() < deadline:
         try:
@@ -314,11 +403,21 @@ def run():
             continue
 
         phone = pick_phone(grid, cfg) or phone
-        for index, target in enumerate(targets):
+        times, spaces = build_index(grid)
+        blocked = [False] * len(specs)
+        unknown = False
+
+        for index, spec in enumerate(specs):
             if dead[index] or attempts[index] >= max_attempts:
+                blocked[index] = True
                 continue
-            cell = find_cell(grid, target)
+            found = resolve_cell(times, spaces, spec)
+            if found is None:
+                unknown = True  # 该日数据暂缺这个场次，先不判定
+                continue
+            time_id, space, cell = found
             if not is_free(cell):
+                blocked[index] = True
                 continue
 
             if creds:
@@ -330,6 +429,14 @@ def run():
                 cred = None
 
             attempts[index] += 1
+            target = {
+                "space_id": str(space.get("id")),
+                "time_id": time_id,
+                "space_name": space.get("spaceName"),
+                "fee": to_number(cell.get("orderFee")),
+                "begin": spec["begin"],
+                "end": spec["end"],
+            }
             log(f"尝试 {target['space_name']} {target['begin']}-{target['end']}（第 {attempts[index]} 次）")
             try:
                 resp = client.order_submit(
@@ -357,18 +464,21 @@ def run():
                 print("=" * 64)
                 print()
                 log("脚本到此结束，不处理支付")
-                try:
-                    import winsound
-
-                    for _ in range(3):
-                        winsound.Beep(1500, 250)
-                        winsound.Beep(1000, 150)
-                except Exception:
-                    pass
+                beep()
                 return 0
 
             log(f"响应异常（无 tradeNo）：{resp}")
             time.sleep(request_gap)
+
+        if not unknown and all(blocked):
+            sold_out_rounds += 1
+            if sold_out_rounds >= 2:
+                log("TARGETS 中的所有场地都已被预约或已无法再尝试，脚本退出")
+                print("提示：请修改 config.py 中的 TARGETS 后重新运行。", flush=True)
+                beep(2)
+                return 3
+        else:
+            sold_out_rounds = 0
 
         time.sleep(poll_interval)
 
@@ -387,6 +497,9 @@ def main():
             log(str(exc))
             return 2
         raise
+    except VenueError as exc:
+        log(f"接口请求失败：{exc}")
+        return 2
 
 
 if __name__ == "__main__":

@@ -1,9 +1,13 @@
 # 私有配置（含登录 token，绝不提交）
 config.py
 
+# 第三方求解器项目（按 README 手动 clone）
+vendor/
+
 # 本地运行产物
 .client_uid
 captcha_debug/
+captcha_eval/
 __pycache__/
 *.pyc
 .venv/

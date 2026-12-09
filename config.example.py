@@ -30,10 +30,22 @@ TARGETS = [
 # 验证码模式：auto 按服务器要求自动判断；on 强制；off 跳过
 CAPTCHA_MODE = "auto"
 
-# 开抢前多少秒弹出人机验证（正常情况下整场只需完成这一次）
+# 全自动识别验证码（推荐）：失败自动换一张重试，连续失败若干次才回退人工点击
+USE_AUTO_SOLVER = True
+# ts = Text_select_captcha v8（默认，准确率最高；需按 README 部署，clone 到 vendor/ 或用 TS_CAPTCHA_ROOT 指定）
+# ddddocr = 旧方案（准确率低，仅作兜底参考）
+AUTO_SOLVER = "ts"
+# 低于该置信度（margin）视为识别失败，换图重试
+AUTO_MIN_MARGIN = 0.10
+# 连续失败多少次后转人工点击
+AUTO_FALLBACK_AFTER = 8
+# 识别失败后换一张重试的间隔（秒）
+AUTO_RETRY_GAP = 2.0
+
+# 开抢前多少秒准备人机验证
 PRE_SOLVE_SECONDS = 30
 
-# 提前准备好的验证码数量；1 表示只做一次
+# 提前准备好的验证码数量；1 表示只做一次（自动识别下多备几张成本很低）
 PRE_SOLVE_COUNT = 1
 
 # 开抢后延迟多少秒才允许第一次下单（等服务器把场次放出来）
@@ -50,6 +62,3 @@ MAX_ATTEMPTS_PER_TARGET = 2
 
 # 到点后多少分钟内仍然继续尝试
 HARD_DEADLINE_MINUTES = 10
-
-# 实验性：用 ddddocr 自动识别验证码（需 pip install ddddocr pillow），失败自动回退人工
-USE_AUTO_SOLVER = False

@@ -2,11 +2,12 @@
 """北大智慧场馆自动抢场脚本（个人学习用途）。
 
 流程：
-  1. 预检登录态与场地数据，解析 config.TARGETS 中的（时间, 场地）
+  1. 预检登录态与场地数据，解析 config.TARGETS 目标组（每组 1~2 片，同一订单提交）
   2. 开抢前 PRE_SOLVE_SECONDS 秒准备人机验证：默认自动识别，
      失败自动换一张重试，连续失败若干次才回退到人工点击
-  3. 到点后轮询余量，发现目标空闲立即下单；全部被抢光时自动退出提醒改配置
-  4. 拿到 tradeNo 即成功，打印支付页链接后退出（不代付）
+  3. 到点后按组轮询余量，本组任一片空闲即组单下单（一单一次验证码）；
+     下单成功打印该单支付链接，继续下一组；全部无望时自动退出提醒改配置
+  4. 每组拿到 tradeNo 即结束（不代付）
 """
 import base64
 import importlib
@@ -21,8 +22,6 @@ from venue_api import VenueClient, VenueError, aes_ecb_base64, encrypt_order_pin
 
 ROOT = Path(__file__).resolve().parent
 CAPTCHA_DUMP = ROOT / "captcha_debug"
-
-TAKEN_HINTS = ("已被", "已订", "售罄", "占用", "约满", "已满", "满了", "手慢", "抢")
 
 
 def log(message):
@@ -117,35 +116,58 @@ def resolve_cell(times, spaces, spec):
     return time_id, space, space.get(time_id) or space.get(str(time_id))
 
 
-def parse_specs(targets):
-    specs = []
-    for time_str, space_name in targets:
-        parts = [norm_hm(part) for part in str(time_str).split("-")]
-        if len(parts) != 2:
-            raise SystemExit(f"时间格式应为 HH:MM-HH:MM：{time_str}")
-        specs.append(
-            {
-                "begin": parts[0],
-                "end": parts[1],
-                "want": norm_space(space_name),
-                "label": f"{space_name} {parts[0]}-{parts[1]}",
-            }
-        )
-    return specs
+def parse_groups(targets):
+    """把 TARGETS 解析为组列表；每组的项拼成同一订单提交。
+
+    每组 1~2 个 (时间段, 场地名)，同一组内一个时间段只能出现一次。
+    兼容旧格式：元素直接是 (时间段, 场地名) 时视为单项目标组。
+    """
+    groups = []
+    for entry in targets:
+        if isinstance(entry, (list, tuple)) and entry and not isinstance(entry[0], str):
+            items = list(entry)
+        else:
+            items = [entry]
+        if not 1 <= len(items) <= 2:
+            raise SystemExit(f"每个目标组最多包含 2 个 (时间段, 场地名)：{entry}")
+        specs = []
+        spans = set()
+        for item in items:
+            try:
+                time_str, space_name = item
+            except (TypeError, ValueError):
+                raise SystemExit(f"目标格式应为 (时间段, 场地名)：{item}")
+            parts = [norm_hm(part) for part in str(time_str).split("-")]
+            if len(parts) != 2:
+                raise SystemExit(f"时间格式应为 HH:MM-HH:MM：{time_str}")
+            if (parts[0], parts[1]) in spans:
+                raise SystemExit(f"同一组内一个时间段只能选一片场地：{time_str}")
+            spans.add((parts[0], parts[1]))
+            specs.append(
+                {
+                    "begin": parts[0],
+                    "end": parts[1],
+                    "want": norm_space(space_name),
+                    "label": f"{space_name} {parts[0]}-{parts[1]}",
+                }
+            )
+        groups.append(specs)
+    return groups
 
 
-def validate_specs(specs, grid):
+def validate_specs(groups, grid):
     """用参考日期的数据校验目标名称是否存在，给出友好报错。"""
     times, spaces = build_index(grid)
-    for spec in specs:
-        if (spec["begin"], spec["end"]) not in times:
-            available = sorted(f"{b}-{e}" for b, e in times)
-            raise SystemExit(
-                f"找不到时间段 {spec['begin']}-{spec['end']}；可选：{available}"
-            )
-        if spec["want"] not in spaces:
-            names = sorted(str(sp.get("spaceName")) for sp in iter_spaces(grid))
-            raise SystemExit(f"找不到场地 {spec['want']}号；可选：{names}")
+    for group in groups:
+        for spec in group:
+            if (spec["begin"], spec["end"]) not in times:
+                available = sorted(f"{b}-{e}" for b, e in times)
+                raise SystemExit(
+                    f"找不到时间段 {spec['begin']}-{spec['end']}；可选：{available}"
+                )
+            if spec["want"] not in spaces:
+                names = sorted(str(sp.get("spaceName")) for sp in iter_spaces(grid))
+                raise SystemExit(f"找不到场地 {spec['want']}号；可选：{names}")
 
 
 def is_free(cell):
@@ -287,8 +309,10 @@ def solve_captcha(client, client_uid, cfg):
 
 # ---------- 下单 ----------
 
-def build_submit_body(site_id, date_str, grid, target, phone, cred):
-    items = [{"spaceId": target["space_id"], "timeId": target["time_id"]}]
+def build_submit_body(site_id, date_str, grid, targets, phone, cred):
+    items = [{"spaceId": t["space_id"], "timeId": t["time_id"]} for t in targets]
+    fees = [t["fee"] for t in targets]
+    order_price = round(sum(fees), 2) if all(fee is not None for fee in fees) else None
     dates = grid.get("reservationDateList") or [date_str]
     body = {
         "reservationOrderJson": json.dumps(items, ensure_ascii=False, separators=(",", ":")),
@@ -296,7 +320,7 @@ def build_submit_body(site_id, date_str, grid, target, phone, cred):
         "weekStartDate": dates[0],
         "reservationType": -1,  # RESERVATION_TYPE.COMMON（半场），前端默认值
         "totalAmt": None,
-        "orderPrice": target["fee"],
+        "orderPrice": order_price,  # 组内各项单价之和（与前端一致）
         "orderPin": encrypt_order_pin(500, 400),
         "venueSiteId": site_id,
         "phone": phone,
@@ -352,11 +376,13 @@ def run():
         wait_until(prep_ts)
 
     grid = fetch_reference_grid(client, site_id, date_str)
-    specs = parse_specs(cfg.TARGETS)
-    validate_specs(specs, grid)
+    groups = parse_groups(cfg.TARGETS)
+    validate_specs(groups, grid)
+    all_specs = [spec for group in groups for spec in group]
     phone = pick_phone(grid, cfg)
     captcha_required = need_captcha(grid, cfg)
-    log("目标列表：" + "，".join(spec["label"] for spec in specs))
+    for g_index, group in enumerate(groups):
+        log(f"目标组 {g_index + 1}：" + " + ".join(spec["label"] for spec in group))
     if phone:
         log(f"预约手机号：{phone[:3]}****{phone[-4:]}")
     log(f"人机验证：{'需要' if captcha_required else '不需要'}")
@@ -364,8 +390,9 @@ def run():
     # 目标日期已开放且所有目标都不可约时，直接退出（省掉一次验证码）
     if date_str in (grid.get("reservationDateList") or []):
         times, spaces = build_index(grid)
-        found = [resolve_cell(times, spaces, spec) for spec in specs]
-        if found and all(item and not is_free(item[2]) for item in found):
+        found = [resolve_cell(times, spaces, spec) for spec in all_specs]
+        # 只有所有目标都有格子数据且均不可约时才提前退出；格子缺失视为数据未就绪
+        if found and all(item and item[2] and not is_free(item[2]) for item in found):
             log("目标日期当前已无可用场次（均已被预约或不可预约），脚本退出")
             print("提示：请修改 config.py 中的 TARGETS 后重新运行。", flush=True)
             beep(2)
@@ -376,7 +403,8 @@ def run():
         count = max(1, int(getattr(cfg, "PRE_SOLVE_COUNT", 1)))
         for index in range(count):
             log(f"准备人机验证（{index + 1}/{count}）")
-            creds.append(solve_captcha(client, client_uid, cfg))
+            verification, token = solve_captcha(client, client_uid, cfg)
+            creds.append((verification, token, time.time()))
         log("人机验证已就绪，等待开抢…")
 
     wait_until(start_ts + float(getattr(cfg, "SUBMIT_DELAY", 0.3)))
@@ -386,10 +414,20 @@ def run():
     max_attempts = max(1, int(getattr(cfg, "MAX_ATTEMPTS_PER_TARGET", 2)))
     # 迟到启动（开抢时间已过）时也至少保留完整的尝试窗口
     deadline = max(start_ts, time.time()) + float(getattr(cfg, "HARD_DEADLINE_MINUTES", 10)) * 60
+    grace_until = start_ts + float(getattr(cfg, "SOLD_OUT_GRACE_SECONDS", 90))
 
-    attempts = [0] * len(specs)
-    dead = [False] * len(specs)
+    base_of_group = []
+    cursor = 0
+    for group in groups:
+        base_of_group.append(cursor)
+        cursor += len(group)
+
+    attempts = [0] * len(all_specs)
+    done = [False] * len(groups)
+    successes = []
+    sold_out = False
     sold_out_rounds = 0
+    last_status = {}
 
     while time.time() < deadline:
         try:
@@ -404,83 +442,157 @@ def run():
 
         phone = pick_phone(grid, cfg) or phone
         times, spaces = build_index(grid)
-        blocked = [False] * len(specs)
         unknown = False
-
-        for index, spec in enumerate(specs):
-            if dead[index] or attempts[index] >= max_attempts:
-                blocked[index] = True
+        status_seen = {}
+        cells = {}
+        for flat, spec in enumerate(all_specs):
+            if attempts[flat] >= max_attempts:
                 continue
             found = resolve_cell(times, spaces, spec)
-            if found is None:
-                unknown = True  # 该日数据暂缺这个场次，先不判定
-                continue
-            time_id, space, cell = found
-            if not is_free(cell):
-                blocked[index] = True
-                continue
-
-            if creds:
-                cred = creds.pop(0)
-            elif captcha_required:
-                log("本轮验证码已用完，需要再完成一次")
-                cred = solve_captcha(client, client_uid, cfg)
+            if found is None or found[2] is None:
+                unknown = True  # 该日数据暂缺这个场次/格子，先不判定
+                status_seen[flat] = None
             else:
-                cred = None
+                status_seen[flat] = (found[2] or {}).get("reservationStatus")
+                if is_free(found[2]):
+                    cells[flat] = found
 
-            attempts[index] += 1
-            target = {
-                "space_id": str(space.get("id")),
-                "time_id": time_id,
-                "space_name": space.get("spaceName"),
-                "fee": to_number(cell.get("orderFee")),
-                "begin": spec["begin"],
-                "end": spec["end"],
-            }
-            log(f"尝试 {target['space_name']} {target['begin']}-{target['end']}（第 {attempts[index]} 次）")
-            try:
-                resp = client.order_submit(
-                    build_submit_body(site_id, date_str, grid, target, phone, cred)
+        # 状态变化时打日志，便于区分“被抢光”和“数据未放出来”
+        for flat, status in status_seen.items():
+            if last_status.get(flat, "?") == status:
+                continue
+            last_status[flat] = status
+            spec = all_specs[flat]
+            if status is None:
+                log(f"{spec['label']}：该日数据暂缺此场次，继续轮询")
+            elif status != 1:
+                log(f"{spec['label']}：当前不可约（reservationStatus={status}）")
+
+        for g_index, group in enumerate(groups):
+            if done[g_index]:
+                continue
+            avail = []
+            for item_no, spec in enumerate(group):
+                flat = base_of_group[g_index] + item_no
+                found = cells.get(flat)
+                if not found:
+                    continue
+                time_id, space, cell = found
+                avail.append(
+                    {
+                        "space_id": str(space.get("id")),
+                        "time_id": time_id,
+                        "space_name": space.get("spaceName"),
+                        "fee": to_number(cell.get("orderFee")),
+                        "begin": spec["begin"],
+                        "end": spec["end"],
+                        "flat": flat,
+                        "label": spec["label"],
+                    }
                 )
-            except VenueError as exc:
-                if exc.code in (408, 406, 401):
-                    log("登录状态失效，请更新 config.py 里的 ACCESS_TOKEN")
-                    return 2
-                message = exc.message or ""
-                log(f"未成功：{message or exc.code}")
-                if any(hint in message for hint in TAKEN_HINTS):
-                    dead[index] = True
-                    log(f"该场次已被他人抢先，跳过 {target['space_name']}")
-                time.sleep(request_gap)
+            if not avail:
                 continue
 
-            if resp and resp.get("tradeNo"):
-                order_id = resp.get("id") or resp.get("orderId") or ""
-                url = f"https://epe.pku.edu.cn/venue/venue-reservation/{order_id}?tradeNo={resp['tradeNo']}"
-                print()
-                print("=" * 64)
-                print("抢场成功！订单已提交，请在浏览器中打开以下链接完成支付：")
-                print(url)
-                print("=" * 64)
-                print()
-                log("脚本到此结束，不处理支付")
-                beep()
-                return 0
+            label = " + ".join(item["label"] for item in avail)
+            # 验证码类失败（预解凭据被新验证码顶掉/过期等）立即换一张、重试同一组
+            while time.time() < deadline:
+                if creds:
+                    verification, token, checked_at = creds.pop(0)
+                    cred = (verification, token)
+                elif captcha_required:
+                    log("获取新的验证码…")
+                    cred = solve_captcha(client, client_uid, cfg)
+                    checked_at = time.time()
+                else:
+                    cred = None
+                    checked_at = 0.0
 
-            log(f"响应异常（无 tradeNo）：{resp}")
-            time.sleep(request_gap)
+                # 实测校验通过后立刻提交订单会被判“验证码非法校验”，需稳定几秒再用
+                settle = float(getattr(cfg, "CAPTCHA_SETTLE_SECONDS", 3.0))
+                if cred is not None and settle > 0:
+                    remain = checked_at + settle - time.time()
+                    if remain > 0:
+                        time.sleep(remain)
 
-        if not unknown and all(blocked):
-            sold_out_rounds += 1
-            if sold_out_rounds >= 2:
-                log("TARGETS 中的所有场地都已被预约或已无法再尝试，脚本退出")
-                print("提示：请修改 config.py 中的 TARGETS 后重新运行。", flush=True)
-                beep(2)
-                return 3
+                log(f"第 {g_index + 1} 组尝试 {label}（一单 {len(avail)} 片）")
+                try:
+                    resp = client.order_submit(
+                        build_submit_body(site_id, date_str, grid, avail, phone, cred)
+                    )
+                except VenueError as exc:
+                    if exc.code in (408, 406, 401):
+                        log("登录状态失效，请更新 config.py 里的 ACCESS_TOKEN")
+                        return 2
+                    message = exc.message or ""
+                    log(f"未成功：{message or exc.code}")
+                    if "验证码" in message and captcha_required:
+                        time.sleep(request_gap)
+                        continue  # 验证码类失败不消耗尝试次数，换新重试
+                    for item in avail:
+                        attempts[item["flat"]] += 1
+                    time.sleep(request_gap)
+                    break
+
+                if resp and resp.get("tradeNo"):
+                    order_id = resp.get("id") or resp.get("orderId") or ""
+                    url = f"https://epe.pku.edu.cn/venue/venue-reservation/{order_id}?tradeNo={resp['tradeNo']}"
+                    done[g_index] = True
+                    successes.append((g_index + 1, label, url))
+                    print()
+                    print("=" * 64)
+                    print(f"第 {g_index + 1} 组抢场成功！订单已提交，请打开以下链接完成支付：")
+                    print(url)
+                    print("=" * 64)
+                    print()
+                    time.sleep(request_gap)  # 多单之间保持间隔
+                    break
+
+                log(f"响应异常（无 tradeNo）：{resp}")
+                for item in avail:
+                    attempts[item["flat"]] += 1
+                time.sleep(request_gap)
+                break
+
+        if all(done):
+            break
+
+        if not unknown and not cells:
+            if time.time() >= grace_until:
+                sold_out_rounds += 1
+                if sold_out_rounds >= 2:
+                    sold_out = True
+                    break
+            # 宽限期内不判“已抢光”，继续轮询等服务器数据/状态就绪
         else:
             sold_out_rounds = 0
 
         time.sleep(poll_interval)
+
+    if all(done):
+        if len(groups) > 1:
+            log(f"全部 {len(groups)} 组均已下单成功")
+            print("订单链接汇总：")
+            for g_no, label, url in successes:
+                print(f"  第 {g_no} 组（{label}）：{url}")
+        log("脚本到此结束，不处理支付")
+        beep()
+        return 0
+
+    if successes:
+        reason = "其余目标已无望" if sold_out else "时间已到"
+        log(f"部分成功（{len(successes)}/{len(groups)} 组），{reason}")
+        print("已成功订单链接：")
+        for g_no, label, url in successes:
+            print(f"  第 {g_no} 组（{label}）：{url}")
+        log("脚本到此结束，不处理支付")
+        beep()
+        return 0
+
+    if sold_out:
+        log("所有目标组都已无可用场次或已无法再尝试，脚本退出")
+        print("提示：请修改 config.py 中的 TARGETS 后重新运行。", flush=True)
+        beep(2)
+        return 3
 
     log("超过时限仍未抢到")
     return 1

@@ -6,8 +6,9 @@
   2. 开抢前 PRE_SOLVE_SECONDS 秒准备人机验证：默认自动识别，
      失败自动换一张重试，连续失败若干次才回退到人工点击
   3. 到点后按组轮询余量，本组任一片空闲即组单下单（一单一次验证码）；
-     下单成功打印该单支付链接，继续下一组；全部无望时自动退出提醒改配置
-  4. 每组拿到 tradeNo 即结束（不代付）
+     任意一组下单成功即打印该单支付链接并结束（服务器限制：存在未支付订单时不能新下单），
+     全部无望时自动退出提醒改配置
+  4. 拿到 tradeNo 即结束（不代付）
 """
 import base64
 import importlib
@@ -428,6 +429,7 @@ def run():
     sold_out = False
     sold_out_rounds = 0
     last_status = {}
+    booked = False
 
     while time.time() < deadline:
         try:
@@ -525,6 +527,14 @@ def run():
                         return 2
                     message = exc.message or ""
                     log(f"未成功：{message or exc.code}")
+                    if "未支付的订单" in message:
+                        log("存在未支付的订单，服务器拒绝新订单；请先在网页处理该订单后重试")
+                        beep(2)
+                        return 2
+                    if "每天只能预约" in message:
+                        log("今日预约次数已达上限，脚本退出")
+                        beep(2)
+                        return 2
                     if "验证码" in message and captcha_required:
                         time.sleep(request_gap)
                         continue  # 验证码类失败不消耗尝试次数，换新重试
@@ -544,7 +554,7 @@ def run():
                     print(url)
                     print("=" * 64)
                     print()
-                    time.sleep(request_gap)  # 多单之间保持间隔
+                    booked = True
                     break
 
                 log(f"响应异常（无 tradeNo）：{resp}")
@@ -553,7 +563,10 @@ def run():
                 time.sleep(request_gap)
                 break
 
-        if all(done):
+            if booked:
+                break  # 已成功，不再尝试后面的组
+
+        if booked:
             break
 
         if not unknown and not cells:
@@ -568,20 +581,10 @@ def run():
 
         time.sleep(poll_interval)
 
-    if all(done):
-        if len(groups) > 1:
-            log(f"全部 {len(groups)} 组均已下单成功")
-            print("订单链接汇总：")
-            for g_no, label, url in successes:
-                print(f"  第 {g_no} 组（{label}）：{url}")
-        log("脚本到此结束，不处理支付")
-        beep()
-        return 0
-
     if successes:
-        reason = "其余目标已无望" if sold_out else "时间已到"
-        log(f"部分成功（{len(successes)}/{len(groups)} 组），{reason}")
-        print("已成功订单链接：")
+        if len(groups) > 1:
+            log(f"第 {successes[0][0]} 组已成功，其余组不再尝试（存在未支付订单时服务器不允许新订单）")
+        print("订单链接：")
         for g_no, label, url in successes:
             print(f"  第 {g_no} 组（{label}）：{url}")
         log("脚本到此结束，不处理支付")

@@ -536,8 +536,9 @@ def run():
                         beep(2)
                         return 2
                     if "验证码" in message and captcha_required:
-                        time.sleep(request_gap)
-                        continue  # 验证码类失败不消耗尝试次数，换新重试
+                        # 验证码类失败不消耗尝试次数：有备用凭据就直接换用提交；
+                        # 没有备用时下一轮现解（含取图与稳定等待），不额外空等
+                        continue
                     for item in avail:
                         attempts[item["flat"]] += 1
                     time.sleep(request_gap)

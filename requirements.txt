@@ -1,9 +1,10 @@
 requests>=2.28
 pycryptodome>=3.18
 
-# 全自动验证码识别（默认路径 captcha_auto2 + Text_select_captcha v8）
+# 全自动验证码识别（captcha_auto2 / Text_select_captcha v8 与 onnx 求解器分支共用）
 onnxruntime>=1.17
 pillow>=10
+numpy>=1.24
 
 # 可选：旧的 ddddocr 方案（AUTO_SOLVER="ddddocr" 时使用）
 # ddddocr>=1.5

@@ -11,7 +11,7 @@
 - 登录态是 localStorage 里的 `dataSix`（一段 access_token），请求时放在 `cgAuthorization` 头里。
 - 下单需要先完成“点选文字”行为验证码（`/api/captcha/get` 取图 → `/api/captcha/check` 校验），校验通过后得到 `captchaVerification` / `captchaToken` 一并提交。
 - 验证码只能一次性使用，因此本脚本在开抢前先把验证码做掉，12:00 整抢跑时直接使用。
-- 默认开启**全自动识别**（基于开源项目 Text_select_captcha v8，纯 ONNX，本地推理）：识别失败会自动换一张重试，连续失败 8 次才回退到人工点击窗口。实测 16 张真实验证码 15 张一次通过（93.8%）。
+- 默认开启**全自动识别**（自训 ONNX 求解器，见下文“全自动验证码识别”；不可用时自动回退 Text_select_captcha v8）：识别失败会自动换一张重试，连续失败 8 次才回退到人工点击窗口。同协议各 200 张真实验证码实测：自训求解器 198/200 通过（99.0%），Text_select_captcha v8 为 161/187（86.1%）。
 
 脚本内所有加密/签名逻辑均按前端混淆代码 1:1 复刻，不修改也不绕过验证码本身。
 
@@ -38,8 +38,10 @@ cp config.example.py config.py   # Windows: copy config.example.py config.py
 | `TARGETS` | 按顺序尝试的目标组列表：每组 1~2 个 `(时间段, 场地名)`，同组拼成一个订单提交（一次验证码），如 `[[("9:00-10:00", "1号"), ("10:00-11:00", "2号")], [("18:00-19:00", "3号")]]`。同一组内一个时间段只能出现一次 |
 | `CAPTCHA_MODE` | `auto` 按服务端要求判断；`on` 强制；`off` 跳过 |
 | `USE_AUTO_SOLVER` | 是否全自动识别验证码（默认 `True`） |
-| `AUTO_SOLVER` | `ts` = Text_select_captcha v8（默认，需先部署，见下文）；`ddddocr` = 旧方案 |
-| `AUTO_MIN_MARGIN` | 低于该置信度视为识别失败、换图重试（默认 `0.10`） |
+| `AUTO_SOLVER` | `onnx` = 自训求解器（默认，需本地有求解器项目，见下文）；`ts` = Text_select_captcha v8（回退方案）；`ddddocr` = 旧方案 |
+| `AUTO_MIN_MARGIN` | 低于该置信度视为识别失败、换图重试（默认 `0.10`，ts 语义） |
+| `AUTO_ONNX_MIN_SIM` | onnx 分支最低余弦相似度（默认 `0.2`，仅作病态错配地板；低于值回退 ts） |
+| `CAPTCHA_SOLVER_ROOT` | 自训求解器项目根目录（含 `src/solve.py` 与 `runs/onnx/`），也可用同名环境变量覆盖 |
 | `AUTO_FALLBACK_AFTER` | 连续失败多少次后回退人工点击（默认 `8`） |
 | `AUTO_RETRY_GAP` | 失败换图重试间隔秒数（默认 `2.0`） |
 | `PRE_SOLVE_SECONDS` | 开抢前多少秒准备验证码（默认 30） |
@@ -87,13 +89,26 @@ python grab.py
 
 ## 全自动验证码识别（默认开启）
 
-本项目的点选验证码提示字不在图片里（接口单独返回 `wordList`），无法直接套用现成模型。做法是：
+本项目的点选验证码提示字不在图片里（接口单独返回 `wordList`），字体/字色/角度/背景均为服务端随机渲染，无法直接套用现成模型。仓库内置两套求解器，按 `AUTO_SOLVER` 选择，默认 `onnx`。
+
+### 方案一：自训 ONNX 求解器（默认，`AUTO_SOLVER="onnx"`）
+
+针对该站点验证码专门训练，纯 ONNX Runtime CPU 推理，不依赖 PyTorch：
+
+- **检测**：DBNet-lite 风格的小型全卷积网络（1.7M 参数）输出全分辨率文字概率图，后处理 = 8 连通域 + minAreaRect 旋转框，按协议固定的 4 横向槽位归位；
+- **识别**：小 CNN 编码器（1.3M 参数）把字块与 487 字参考字库（合成渲染 8 变体）映射到 192 维嵌入，用**余弦相似度做字形匹配**（不做字符分类）；
+- **匹配**：3 个提示字 × 4 个场景字块的全局最优一一分配（24 组合穷举），按提示字顺序输出 310×155 点击坐标；
+- 两个模型均在严格复刻服务端渲染的合成数据上训练（字体、9 色盘、旋转角、底图池、水印均按真实样本校准），单张约 55 ms（CPU）。
+
+模型与训练/评测工具在本地求解器项目中（`src/solve.py` + `runs/onnx/`，不随本仓库分发），用 `CAPTCHA_SOLVER_ROOT`（或同名环境变量）指定路径。求解失败或相似度低于地板时自动回退方案二。
+
+### 方案二：Text_select_captcha v8（回退，`AUTO_SOLVER="ts"`）
 
 - 用 [Text_select_captcha](https://github.com/MgArcher/Text_select_captcha)（v8，纯 ONNX Runtime，无需 PyTorch）的 YOLO 检测器找出图上的场景字；
 - 把 3 个提示字渲染成“白底黑字”小图（该模型提示字的训练形态），与场景字一起送入它的 encoder 做**字形相似度匹配**（不做字符分类），再全局最优一一分配；
 - 按提示字顺序换算成 310×155 点击坐标。
 
-### 部署
+#### 部署（仅方案二需要）
 
 ```bash
 git clone --depth 1 https://github.com/MgArcher/Text_select_captcha.git vendor/Text_select_captcha
@@ -102,11 +117,25 @@ python -m pip install -r requirements.txt   # 额外安装 onnxruntime / pillow
 
 模型权重（约 17.5 MB）随仓库提供，无需额外下载。也可以 clone 到相邻目录，或用环境变量 `TS_CAPTCHA_ROOT` 指定路径。
 
-### 实测与回退
+### 公平对比评测（2026-12）
 
-- 2026-12 实测：16 张真实验证码，自动识别产出 16/16，服务端校验通过 15/16（93.8%，95% CI 71.7%~98.9%），单张耗时约 100~200 ms（CPU）。
-- 识别失败（含低置信、坐标异常）会自动换一张重试，默认间隔 2 秒；连续失败 8 次才回退到人工点击窗口（`AUTO_FALLBACK_AFTER` 可调）。
-- 服务端对验证码发放有限流（`[250]`，连发约 8 张后冷却 ~1 分钟），脚本会自动等待冷却后继续。
+两套求解器在同一服务、同一时段、**均不设置信度阈值**、按 8 张/分独立采样的协议下各测 200 张；正确与否以服务端 `/api/captcha/check` 返回 `0000` 为准：
+
+| 指标 | 自训 ONNX | Text_select_captcha v8 |
+| --- | --- | --- |
+| trial 数 | 200 | 200 |
+| 提交 check | 200 | 187（13 次未出点） |
+| 通过（按提交） | **198（99.0%）**，95% CI 96.4%~99.7% | 161（86.1%），95% CI 80.4%~90.3% |
+| 通过（按 trial） | **99.0%**，95% CI 96.4%~99.7% | 80.5%，95% CI 74.5%~85.4% |
+| 单张耗时（CPU） | ~55 ms | ~149 ms |
+
+按 trial 计 198/200 vs 161/200，差值 0.185；原假设（两者正确概率相同，取加权平均 359/400）下差值服从 N(0, 14719/16000000)，z≈6.10，双侧 p≈1.1×10⁻⁹。两臂为独立样本（非同图配对）。README 旧版记录的 v8“16 张 15 过（93.8%）”为小样本结果（n=16 时 95% CI 本身就有 71.7%~98.9%），已被上表取代。
+
+其他实测结论：
+
+- 错误与置信度几乎无关：ONNX 仅有的 2 张失败样本相似度为 0.46 / 0.64，任何阈值都会误伤正确结果；`AUTO_ONNX_MIN_SIM` 默认 0.2 仅作病态错配（曾见相似度 -0.20 的反相关样本）地板；
+- 识别失败（不出点/低于地板）会自动换一张重试，默认间隔 2 秒；连续失败 8 次才回退到人工点击窗口（`AUTO_FALLBACK_AFTER` 可调）；
+- 服务端对验证码发放有限流（`[250]`，实测 8 张/分不触发，9~10 张/分周期性触发），脚本会自动等待冷却后继续；
 - 复测工具：`python captcha_eval.py [样本数] [间隔秒] [ddddocr|ts]`。注意间隔不要小于 10 秒，否则会触发限流、浪费样本。
 
 > 旧的 ddddocr 方案（`AUTO_SOLVER = "ddddocr"`）保留作对照：实测端到端仅 ~31%，不推荐使用。
@@ -123,7 +152,7 @@ python -m pip install -r requirements.txt   # 额外安装 onnxruntime / pillow
 grab.py          主流程：预检 -> 预做验证码 -> 轮询 -> 下单
 venue_api.py     签名、登录态与接口封装
 captcha_ui.py    验证码点选窗口（tkinter，自动识别失败时的回退）
-captcha_auto2.py 全自动识别（Text_select_captcha v8 字形匹配，默认）
+captcha_auto2.py 全自动识别回退方案（Text_select_captcha v8 字形匹配，AUTO_SOLVER="ts" 时使用）
 captcha_auto.py  旧的 ddddocr 自动识别（AUTO_SOLVER="ddddocr" 时使用）
 captcha_eval.py  识别率实测工具（抓真实样本 -> 识别 -> 服务端校验）
 config.example.py  配置模板（config.py 为本地私有配置）

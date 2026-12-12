@@ -35,11 +35,18 @@ CAPTCHA_MODE = "auto"
 
 # 全自动识别验证码（推荐）：失败自动换一张重试，连续失败若干次才回退人工点击
 USE_AUTO_SOLVER = True
-# ts = Text_select_captcha v8（默认，准确率最高；需按 README 部署，clone 到 vendor/ 或用 TS_CAPTCHA_ROOT 指定）
+# ts = Text_select_captcha v8（需按 README 部署，clone 到 vendor/ 或用 TS_CAPTCHA_ROOT 指定）
+# onnx = 自训求解器（pku-venue-captcha 项目，低置信自动回退 ts，再不行转人工）
 # ddddocr = 旧方案（准确率低，仅作兜底参考）
-AUTO_SOLVER = "ts"
-# 低于该置信度（margin）视为识别失败，换图重试
+AUTO_SOLVER = "onnx"
+# 低于该置信度（margin）视为识别失败，换图重试（ts 语义）
 AUTO_MIN_MARGIN = 0.10
+# onnx 分支的最低余弦相似度，低于该值回退 ts。
+# 真机 200 张实测：错误与相似度几乎无关（失败样本 0.46/0.64），高阈值只会白换图；
+# 0.2 仅作病态错配地板（曾见 -0.205 反相关样本）。
+AUTO_ONNX_MIN_SIM = 0.2
+# 自训求解器项目根目录（含 src/solve.py 与 runs/onnx/）
+CAPTCHA_SOLVER_ROOT = r"D:\projects\pku-venue-captcha"
 # 连续失败多少次后转人工点击
 AUTO_FALLBACK_AFTER = 8
 # 识别失败后换一张重试的间隔（秒）

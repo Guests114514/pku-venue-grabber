@@ -226,6 +226,57 @@ def _make_auto_solver(cfg):
                     return None, None
 
             return solve, name
+        if name == "onnx":
+            # 自训求解器（pku-venue-captcha：DBNet-lite 检测 + CNN 字编码匹配，纯 ONNX CPU）。
+            # 低置信/失败时回退 ts，ts 也不可用或失败时返回 None，交给换图/转人工逻辑。
+            import io as _io
+            import os as _os
+
+            import numpy as _np
+            from PIL import Image as _Image
+
+            root = Path(
+                _os.environ.get(
+                    "CAPTCHA_SOLVER_ROOT",
+                    str(getattr(cfg, "CAPTCHA_SOLVER_ROOT", r"D:\projects\pku-venue-captcha")),
+                )
+            )
+            sys.path.insert(0, str(root / "src"))
+            from solve import Solver
+
+            solver = Solver()
+            onnx_min_sim = float(getattr(cfg, "AUTO_ONNX_MIN_SIM", 0.55))
+            ts_fallback = None
+            try:
+                from captcha_auto2 import solve_points as _ts_solve, warmup as _ts_warmup
+
+                _ts_warmup()
+                ts_fallback = _ts_solve
+            except Exception as exc:
+                log(f"onnx 分支的 ts 回退不可用（{exc}），低置信时将直接换图/转人工")
+
+            def solve(image, words):
+                margin = None
+                try:
+                    img = _np.asarray(_Image.open(_io.BytesIO(image)).convert("RGB"))
+                    res = solver.solve(img, words)
+                    if res is not None:
+                        margin = float(res["min_sim"])
+                        if margin >= onnx_min_sim:
+                            return [(round(x), round(y)) for x, y in res["clicks"]], margin
+                        log(f"onnx 低置信（min_sim={margin:.2f} < {onnx_min_sim}），尝试 ts 回退")
+                except Exception as exc:
+                    log(f"onnx 识别异常：{exc}")
+                if ts_fallback is not None:
+                    try:
+                        points, info = ts_fallback(image, words, min_margin=min_margin)
+                        if points:
+                            return points, info.get("margin")
+                    except Exception as exc:
+                        log(f"ts 回退异常：{exc}")
+                return None, margin
+
+            return solve, name
         log(f"未知的 AUTO_SOLVER={name}，将使用人工点击")
     except Exception as exc:
         log(f"自动识别不可用（{exc}），将使用人工点击")

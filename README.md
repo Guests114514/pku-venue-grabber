@@ -38,10 +38,10 @@ cp config.example.py config.py   # Windows: copy config.example.py config.py
 | `TARGETS` | 按顺序尝试的目标组列表：每组 1~2 个 `(时间段, 场地名)`，同组拼成一个订单提交（一次验证码），如 `[[("9:00-10:00", "1号"), ("10:00-11:00", "2号")], [("18:00-19:00", "3号")]]`。同一组内一个时间段只能出现一次 |
 | `CAPTCHA_MODE` | `auto` 按服务端要求判断；`on` 强制；`off` 跳过 |
 | `USE_AUTO_SOLVER` | 是否全自动识别验证码（默认 `True`） |
-| `AUTO_SOLVER` | `onnx` = 自训求解器（默认，需本地有求解器项目，见下文）；`ts` = Text_select_captcha v8（回退方案）；`ddddocr` = 旧方案 |
+| `AUTO_SOLVER` | `onnx` = 自训求解器（默认，需按下文部署配套求解器仓库）；`ts` = Text_select_captcha v8（回退方案）；`ddddocr` = 旧方案 |
 | `AUTO_MIN_MARGIN` | 低于该置信度视为识别失败、换图重试（默认 `0.10`，ts 语义） |
 | `AUTO_ONNX_MIN_SIM` | onnx 分支最低余弦相似度（默认 `0.2`，仅作病态错配地板；低于值回退 ts） |
-| `CAPTCHA_SOLVER_ROOT` | 自训求解器项目根目录（含 `src/solve.py` 与 `runs/onnx/`），也可用同名环境变量覆盖 |
+| `CAPTCHA_SOLVER_ROOT` | 自训求解器项目根目录（含 `src/solve.py` 与 `models/`），可留空；留空时自动查找环境变量、`vendor/pku-venue-captcha`、相邻目录 |
 | `AUTO_FALLBACK_AFTER` | 连续失败多少次后回退人工点击（默认 `8`） |
 | `AUTO_RETRY_GAP` | 失败换图重试间隔秒数（默认 `2.0`） |
 | `PRE_SOLVE_SECONDS` | 开抢前多少秒准备验证码（默认 30） |
@@ -100,7 +100,14 @@ python grab.py
 - **匹配**：3 个提示字 × 4 个场景字块的全局最优一一分配（24 组合穷举），按提示字顺序输出 310×155 点击坐标；
 - 两个模型均在严格复刻服务端渲染的合成数据上训练（字体、9 色盘、旋转角、底图池、水印均按真实样本校准），单张约 55 ms（CPU）。
 
-模型与训练/评测工具在本地求解器项目中（`src/solve.py` + `runs/onnx/`，不随本仓库分发），用 `CAPTCHA_SOLVER_ROOT`（或同名环境变量）指定路径。求解失败或相似度低于地板时自动回退方案二。
+模型权重与推理代码在配套的求解器仓库 [Guests114514/pku-venue-captcha](https://github.com/Guests114514/pku-venue-captcha)（含 `src/solve.py` 与 `models/` 权重，共约 12 MB），本仓库只负责调用。**部署（方案一需要）**：
+
+```bash
+git clone --depth 1 https://github.com/Guests114514/pku-venue-captcha.git vendor/pku-venue-captcha
+python -m pip install -r vendor/pku-venue-captcha/requirements.txt
+```
+
+求解器查找顺序：环境变量 `CAPTCHA_SOLVER_ROOT` → `config.py` 同名键 → `vendor/pku-venue-captcha` → 相邻目录 `../pku-venue-captcha`；clone 到 `vendor/` 或相邻目录后无需任何配置。找不到求解器（或加载失败）时自动整体回退方案二。
 
 ### 方案二：Text_select_captcha v8（回退，`AUTO_SOLVER="ts"`）
 

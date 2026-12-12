@@ -45,8 +45,9 @@ AUTO_MIN_MARGIN = 0.10
 # 真机 200 张实测：错误与相似度几乎无关（失败样本 0.46/0.64），高阈值只会白换图；
 # 0.2 仅作病态错配地板（曾见 -0.205 反相关样本）。
 AUTO_ONNX_MIN_SIM = 0.2
-# 自训求解器项目根目录（含 src/solve.py 与 runs/onnx/）
-CAPTCHA_SOLVER_ROOT = r"D:\projects\pku-venue-captcha"
+# 自训求解器项目根目录（含 src/solve.py 与 models/）。
+# 留空则依次查找环境变量 CAPTCHA_SOLVER_ROOT、vendor/pku-venue-captcha、相邻目录 ../pku-venue-captcha
+CAPTCHA_SOLVER_ROOT = ""
 # 连续失败多少次后转人工点击
 AUTO_FALLBACK_AFTER = 8
 # 识别失败后换一张重试的间隔（秒）

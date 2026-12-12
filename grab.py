@@ -235,17 +235,44 @@ def _make_auto_solver(cfg):
             import numpy as _np
             from PIL import Image as _Image
 
-            root = Path(
-                _os.environ.get(
-                    "CAPTCHA_SOLVER_ROOT",
-                    str(getattr(cfg, "CAPTCHA_SOLVER_ROOT", r"D:\projects\pku-venue-captcha")),
-                )
+            # 求解器仓库 https://github.com/Guests114514/pku-venue-captcha：
+            # 依次尝试环境变量 CAPTCHA_SOLVER_ROOT、config 同名键、
+            # 本项目下 vendor/pku-venue-captcha、相邻目录 ../pku-venue-captcha
+            cands = []
+            env_root = _os.environ.get("CAPTCHA_SOLVER_ROOT") or str(
+                getattr(cfg, "CAPTCHA_SOLVER_ROOT", "") or ""
             )
-            sys.path.insert(0, str(root / "src"))
-            from solve import Solver
+            if env_root:
+                cands.append(Path(env_root))
+            cands += [ROOT / "vendor" / "pku-venue-captcha", ROOT.parent / "pku-venue-captcha"]
+            root = next((c for c in cands if (c / "src" / "solve.py").exists()), None)
+            try:
+                if root is None:
+                    tried = "、".join(str(c) for c in cands)
+                    raise RuntimeError(
+                        f"未找到自训求解器（找过：{tried}），可 clone "
+                        "https://github.com/Guests114514/pku-venue-captcha 到 vendor/pku-venue-captcha"
+                    )
+                sys.path.insert(0, str(root / "src"))
+                from solve import Solver
 
-            solver = Solver()
-            onnx_min_sim = float(getattr(cfg, "AUTO_ONNX_MIN_SIM", 0.55))
+                solver = Solver()
+            except Exception as exc:
+                log(f"onnx 求解器不可用（{exc}），整体回退 ts")
+                from captcha_auto2 import solve_points as _ts_all, warmup as _ts_warm
+
+                _ts_warm()
+
+                def solve(image, words):
+                    try:
+                        points, info = _ts_all(image, words, min_margin=min_margin)
+                        return points, info.get("margin")
+                    except Exception as exc2:
+                        log(f"自动识别异常：{exc2}")
+                        return None, None
+
+                return solve, "ts"
+            onnx_min_sim = float(getattr(cfg, "AUTO_ONNX_MIN_SIM", 0.2))
             ts_fallback = None
             try:
                 from captcha_auto2 import solve_points as _ts_solve, warmup as _ts_warmup
